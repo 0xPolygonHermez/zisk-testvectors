@@ -28,8 +28,8 @@ disabled because ZisK does not implement the traps they exercise
 
 ## Program headers: the code segment is `PF_X` only
 
-The ELFs carry two `PT_LOAD` segments: the code at `0x80000000` (`PF_X`, no
-`PF_R`) and the data at `0xa0010000` (`PF_RW`). ZisK loads a `PF_X | PF_R`
+The ELFs carry two `PT_LOAD` segments: the code at `0xA8000000` (`PF_X`, no
+`PF_R`) and the data at `0xC0010000` (`PF_RW`). ZisK loads a `PF_X | PF_R`
 ("execute-and-read") code segment **twice** — transpiled as instructions, and
 again as ROM read-only data — and prints a warning that `PF_X`-only is faster.
 None of these tests keep read-only data in ROM (test data, the signature area
@@ -50,30 +50,56 @@ file). A fresh RISCOF run with `env/link.ld` produces the same ELFs directly:
 relinking a test both ways yields images that differ only in that `p_flags`
 byte, and identical signatures.
 
+## Exit code: `RVMODEL_HALT` exits with 0
+
+ZisK ends an execution as failed when its exit call (`ecall` with `a7 = 93`)
+carries a nonzero exit code in `a0`, and refuses to prove it. The ZisK exit path
+of `RVMODEL_HALT` used to leave `a0` as the test left it, so most tests ended as
+failed; [`env/model_test.h`](env/model_test.h) now sets `li a0, 0` before the
+`ecall`.
+
+The committed set was retrofitted with
+[`tools/elf_exit_code_zero.py`](tools/elf_exit_code_zero.py) rather than
+regenerated. In each ELF, the `j loop` that follows the QEMU exit store (never
+reached under QEMU, since that store ends the run) becomes `li a0, 0` of the same
+size, and the `beq` that selects the ZisK path is retargeted to it, so ZisK runs
+`li a0, 0; li a7, 93; ecall`. Nothing moves and no other byte changes; the
+reference signatures are unaffected. A fresh RISCOF run with `env/model_test.h`
+puts the `li a0, 0` at the start of `zisk_exit` instead, with the same effect.
+
 ## Memory-layout dependency (important)
 
 The DUT ELFs are **not** built with `cargo-zisk`. They are compiled from the
 `riscv-arch-test` assembly sources with `riscv64-unknown-elf-gcc`, a linker
-script ([`env/link.ld`](env/link.ld), entry `0x80000000`), and the ZisK
-compliance macros (`model_test.h`). Two absolute addresses are baked into
-`model_test.h` and
+script ([`env/link.ld`](env/link.ld), entry `0xA8000000`), and the ZisK
+compliance macros (`model_test.h`). The code origin in `link.ld` and two absolute
+addresses baked into `model_test.h`
 **must match the ZisK emulator's memory map** (`zisk` repo, `core/src/mem.rs`):
 
 | Purpose | Constant (`core/src/mem.rs`) | Value | Used in `model_test.h` |
 |---|---|---|---|
-| ZisK arch-id marker | `ARCH_ID_CSR_ADDR = CSR_ADDR + ARCH_ID_CSR*8` | `0xa040f890` | `RVMODEL_HALT` reads it and compares to `ARCH_ID_ZISK` to choose the `ecall` exit path |
-| Signature output | `OUTPUT_ADDR = SYS_ADDR + SYS_SIZE` | `0xa0410000` | `RVMODEL_HALT` copies the signature region here; `ziskemu -f` reads it back |
+| ZisK arch-id marker | `ARCH_ID_CSR_ADDR = CSR_ADDR + ARCH_ID_CSR*8` | `0xC040F890` | `RVMODEL_HALT` reads it and compares to `ARCH_ID_ZISK` to choose the `ecall` exit path |
+| Signature output | `OUTPUT_ADDR = SYS_ADDR + SYS_SIZE` | `0xC0410000` | `RVMODEL_HALT` copies the signature region here; `ziskemu -f` reads it back |
 
-These values move whenever `SYS_ADDR` changes. `SYS_ADDR = RAM_ADDR +
+The two `model_test.h` addresses move whenever `SYS_ADDR` changes. `SYS_ADDR = RAM_ADDR +
 STACK_SIZE`, so introducing/resizing the stack region shifts both. When they
 drift, the tests fall through to the QEMU-style halt (`sw` to `0x100000`), which
 is outside the ZisK writable section and **panics the emulator** — every test
 then fails. If you change the memory map in `zisk`, recompute the two addresses
 and regenerate (below).
 
+The code itself must also sit inside ZisK's ROM window, which starts at
+`ROM_ADDR` (`0xA8000000` since the 33-bit address map; before that `0x90000000`, and
+`0x80000000` until the input region grew to 2 GB). `link.ld` places the code there with
+`. = 0xA8000000;` and the data at `RAM_ADDR + 0x10000` (`0xC0010000`).
+Code addresses are baked into each ELF, so a ROM move needs a relink, not just
+a retrofit; the reference signatures do not depend on where the DUT code is
+linked and stay the same.
+
 > The public `hermeznetwork/ziskof:latest` image ships an outdated
 > `model_test.h` (arch-id `0xa0008f12`), a `RV64IMA`-only `zisk_isa.yaml`, and a
-> `link.ld` without a `PHDRS` block (so its code segment comes out `PF_X | PF_R`).
+> `link.ld` linked at the old ROM origin `0x80000000` and without a `PHDRS` block
+> (so its code segment comes out `PF_X | PF_R`).
 > The patched copies used to generate this set live in [`env/`](env/); the diffs
 > against the image are in [`patches/`](patches/). The `zisk_isa.yaml` ISA string
 > now enables the bit-manipulation extensions
@@ -125,6 +151,9 @@ Prerequisites: Docker, and a checkout of the `zisk` repo.
    # sanity check: with env/link.ld mounted the code segments are already PF_X
    # only, so this must report "0 modified" (it retrofits them otherwise):
    "$RISCOF/tools/elf_x_only.py" $(find "$OUT/riscof_work" -name 'my.elf*')
+   # likewise, with env/model_test.h mounted RVMODEL_HALT already exits with 0,
+   # so this must report "0 modified" too:
+   "$RISCOF/tools/elf_exit_code_zero.py" $(find "$OUT/riscof_work" -name 'my.elf*')
    ```
 
 4. Verify every ELF passes exactly as the CI does, then copy over `riscof_work/`:
@@ -156,9 +185,35 @@ image (or a local run) to reproduce them:
   between the base ISA and the first `Z` extension (`rv64i_zbb_zbkb`), so insert
   one before the march is passed to the compiler:
   `march = re.sub(r'(?<=[a-z0-9])(z)', r'_\1', march)`.
-- **`riscof` suite:** the committed set was generated from `riscv-arch-test`
-  commit `b91f98f3` (see `commit_id` in `test_list.yaml`); the `B`/`K` sources at
-  that commit were used so the new tests match the rest of the set.
+- **`riscof` suite:** the `B`/`K` tests were generated from `riscv-arch-test`
+  commit `b91f98f3`, sources and suite env (the rest of the set comes from other
+  trees, see the relinking note below).
+
+### Note: relinking the committed set without Docker
+
+When only the memory map moves, edit [`env/link.ld`](env/link.ld) and
+[`env/model_test.h`](env/model_test.h) and relink the committed set with
+[`tools/relink_dut.py`](tools/relink_dut.py). It replays
+[`riscof_work/Makefile.DUT-zisk`](riscof_work/Makefile.DUT-zisk) (the same compiler flags,
+`/workspace/...` paths remapped, the `/program` run dropped, `-ffile-prefix-map` so the
+DWARF paths still read `/workspace/...`) and builds `rv64i_m/{B,K}`, which that Makefile
+predates, with the same flags. The reference signatures are kept: they do not depend on
+where the DUT is linked. Steps 3–4 then apply unchanged.
+
+The script needs three `riscv-arch-test` trees, because the committed set mixes them:
+
+- the `Makefile.DUT-zisk` tests: sources at commit `0bf9236d` (it holds every one of them
+  at its `test_list.yaml` `commit_id`; `b91f98f3` lacks the split `*_b15/` tests), and the
+  suite env (`arch_test.h`, `encoding.h`) of the `hermeznetwork/ziskof` image (its
+  `/workspace/riscv-arch-test`, release 3.9.1, which `docker cp` extracts). That env, not
+  the one at `0bf9236d`, is what reproduces the committed code;
+- `rv64i_m/{B,K}`: sources and env at `b91f98f3`, `-march` taken from each ELF's
+  `Tag_RISCV_arch`.
+
+Relinked with the old `env/` (`0x90000000`) and `riscv64-unknown-elf-gcc` 14.2, this
+reproduces the committed set: the 655 `Makefile.DUT-zisk` ELFs with identical loadable
+sections, and the 50 `B`/`K` ELFs identical except for two alignment `nop`s after `loop`.
+The `0xA8000000` set was produced this way (`emulate_all.sh`: 704 passed, 0 failed).
 
 ## The patches
 
@@ -166,9 +221,12 @@ See [`patches/`](patches/) for the unified diffs, and [`env/`](env/) for the
 full patched files that step 2 mounts.
 
 - [`patches/model_test.h.patch`](patches/model_test.h.patch)
-  - signature destination `la t2, tohost` → `li t2, 0xa0410000` (`OUTPUT_ADDR`)
-  - arch-id read `li t1, 0xa0008f12` → `li t1, 0xa040f890` (`ARCH_ID_CSR_ADDR`)
+  - signature destination `la t2, tohost` → `li t2, 0xC0410000` (`OUTPUT_ADDR`)
+  - arch-id read `li t1, 0xa0008f12` → `li t1, 0xC040F890` (`ARCH_ID_CSR_ADDR`)
+  - `li a0, 0` before the ZisK exit `ecall`, so the exit code is 0 (see above)
 - [`patches/link.ld.patch`](patches/link.ld.patch)
+  - code origin `0x80000000` → `0xA8000000` (`ROM_ADDR`) and data origin
+    `0xa0010000` → `0xC0010000` (`RAM_ADDR + 0x10000`), see the memory-layout section above
   - adds a `PHDRS` block so the code segment is `PF_X` only instead of
     `PF_X | PF_R` (see the program-headers section above), plus the `.rodata`
     emptiness assert
